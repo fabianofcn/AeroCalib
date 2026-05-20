@@ -5,13 +5,7 @@ The implementation of our [2018 CVMP DeepCalib](https://drive.google.com/file/d/
 
 - [Short description](#short-description)
 - [Requirements](#requirements)
-- [Dataset generation](#dataset-generation)
-- [Training DeepCalib](#training-deepcalib)
-- [Camera calibraition](#camera-calibration)
-- [Notes](#notes)
-  - [Different architectures](#different-architectures)
-  - [Weights](#weights)
-  - [Undistortion](#undistortion)
+- [Undistortion](#undistortion)
 - [Citation](#citation)
 
 ## Short description
