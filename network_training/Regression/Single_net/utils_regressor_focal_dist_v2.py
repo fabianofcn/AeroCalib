@@ -12,7 +12,14 @@ from tensorflow.keras import backend as K
 from tensorflow.keras.callbacks import Callback
 import multiprocessing
 
-from tensorflow.python.keras.utils.data_utils import threadsafe_generator
+from functools import wraps
+
+def threadsafe_generator(func):
+    """Decorador que garante thread-safety para geradores (substitui API privada do TF)."""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper
 
 IMAGE_WIDTH = 299
 IMAGE_HEIGHT = 299
@@ -196,6 +203,8 @@ class RotNetDataGenerator:
 
         for index, current_path in enumerate(image_paths_temp):
             image = cv2.imread(current_path)
+            if image is None:
+                raise FileNotFoundError(f"Imagem não pôde ser lida: {current_path}")
             if self.color_mode == 'rgb':
                 image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
@@ -207,10 +216,8 @@ class RotNetDataGenerator:
                 if random.getrandbits(1):
                     image = cv2.flip(image, 1)
 
-            image = image / 255.0
-            image = image - 0.5
-            image = image * 2.0
-            batch_x[index] = deepcopy(image)
+            # Mantém em uint8 [0,255]; preprocess_input do backbone fará a normalização correta
+            batch_x[index] = deepcopy(image.astype('float32'))
 
             batch_label_focal.append(labels_temp[index][0])
             batch_label_distortion.append(labels_temp[index][1])

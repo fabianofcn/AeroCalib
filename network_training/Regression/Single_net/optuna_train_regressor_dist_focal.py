@@ -1,33 +1,36 @@
 import os
-import numpy as np
 import glob
 import random
 import datetime
+import multiprocessing
+
 import tensorflow as tf
 from tensorflow.keras.callbacks import TensorBoard, EarlyStopping
-#from tensorflow.keras.callbacks import TensorBoard, EarlyStopping  # Adicionando a importação do EarlyStopping
-#from tensorflow.keras.applications.inception_v3 import InceptionV3, preprocess_input
-#from tensorflow.keras.applications import Xception
-#from tensorflow.keras.applications.xception import preprocess_input  # Para Xception
-#from tensorflow.keras.applications.vgg16 import VGG16, preprocess_input
-#from tensorflow.keras.applications.vgg19 import VGG19, preprocess_input
-#from tensorflow.keras.applications import ResNet50
-#from tensorflow.keras.applications.resnet50 import preprocess_input
-# from keras.applications import ResNet50
-# from tensorflow.keras.applications import MobileNetV2
-#from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 from tensorflow.keras.applications import MobileNet
-from tensorflow.keras.applications.mobilenet import preprocess_input  # Para MobileNet
+from tensorflow.keras.applications.mobilenet import preprocess_input
 from tensorflow.keras.models import Model
-from tensorflow.keras.layers import Dense, Flatten, Input
-from utils_regressor_focal_dist_v2 import RotNetDataGenerator, CustomModelCheckpoint
+from tensorflow.keras.layers import Dense, Flatten, Input, Dropout
 from tensorflow.keras import optimizers
-from shutil import copyfile
-import multiprocessing
 import optuna
 
+from utils_regressor_focal_dist_v2 import RotNetDataGenerator, CustomModelCheckpoint
 
-def main(trial):
+
+# ─── Configuration ────────────────────────────────────────────────────────────
+IMAGE_FILE_PATH_DISTORTED = ""   # <-- defina o caminho antes de executar
+
+FOCAL_START  = 50
+FOCAL_END    = 500
+DIST_END     = 1.2
+INPUT_SHAPE  = (224, 224, 3)
+BATCH_SIZE   = 32
+NB_EPOCH     = 50
+N_TRIALS     = 100
+EARLY_STOP_PATIENCE = 10
+
+
+# ─── GPU setup ────────────────────────────────────────────────────────────────
+def configure_gpus():
     gpus = tf.config.list_physical_devices('GPU')
     if gpus:
         try:
@@ -37,103 +40,153 @@ def main(trial):
         except RuntimeError as e:
             print(e)
 
-    model_name = 'model_multi_class\\'
-    SAVE = "new_logs\\" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + '\\'
-    output_folder = SAVE + model_name
-    os.makedirs(output_folder, exist_ok=True)
 
-    output_log = output_folder + "Log\\"
-    os.makedirs(output_log, exist_ok=True)
+# ─── Data loading ─────────────────────────────────────────────────────────────
+def get_paths(base_path):
+    if not base_path:
+        raise ValueError("IMAGE_FILE_PATH_DISTORTED não foi definido. Edite a variável no topo do script.")
 
-    output_weight = output_folder + "Best\\"
+    def load_split(split):
+        paths = glob.glob(os.path.join(base_path, split, "*.jpg"))
+        if not paths:
+            raise FileNotFoundError(f"Nenhuma imagem encontrada em: {os.path.join(base_path, split)}")
+        paths.sort()
+        labels_focal = [
+            (float(p.split('_f_')[1].split('_d_')[0]) - FOCAL_START) / (FOCAL_END - FOCAL_START)
+            for p in paths
+        ]
+        labels_dist = [
+            float(p.split('_d_')[1].split('.jpg')[0]) / DIST_END
+            for p in paths
+        ]
+        combined = list(zip(paths, labels_focal, labels_dist))
+        random.shuffle(combined)
+        paths_out, lf, ld = zip(*combined)
+        labels = [list(a) for a in zip(lf, ld)]
+        return list(paths_out), labels
+
+    paths_train, labels_train = load_split('train')
+    paths_valid, labels_valid = load_split('valid')
+    print(f"{len(paths_train)} train samples | {len(paths_valid)} valid samples")
+    return paths_train, labels_train, paths_valid, labels_valid
+
+
+# ─── Optuna pruning callback ─────────────────────────────────────────────────
+class OptunaPruningCallback(tf.keras.callbacks.Callback):
+    """Reporta val_loss ao Optuna após cada época e interrompe se o trial for podado."""
+    def __init__(self, trial):
+        super().__init__()
+        self.trial = trial
+
+    def on_epoch_end(self, epoch, logs=None):
+        val_loss = (logs or {}).get('val_loss')
+        if val_loss is not None:
+            self.trial.report(val_loss, epoch)
+            if self.trial.should_prune():
+                raise optuna.exceptions.TrialPruned()
+
+
+# ─── Optuna objective ─────────────────────────────────────────────────────────
+def objective(trial):
+    tf.keras.backend.clear_session()  # libera memória GPU/CPU entre trials
+    configure_gpus()
+
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    output_folder = os.path.join("new_logs", f"{timestamp}_trial{trial.number}", "model_multi_class")
+    output_log    = os.path.join(output_folder, "Log")
+    output_weight = os.path.join(output_folder, "Best")
+    os.makedirs(output_log,    exist_ok=True)
     os.makedirs(output_weight, exist_ok=True)
 
-    batch_size = 32
-    nb_epoch = 2
+    # ── Hiperparâmetros otimizados pelo Optuna ──
+    learning_rate  = trial.suggest_float("learning_rate", 1e-5, 1e-2, log=True)
+    n_layers_focal = trial.suggest_int("nLayersFocal", 1, 6)
+    n_layers_dist  = trial.suggest_int("nLayersDist",  1, 6)
+    dropout_rate   = trial.suggest_float("dropout_rate", 0.0, 0.5)
+    loss_fn        = trial.suggest_categorical("loss_fn", ["mse", "logcosh", "mae"])
 
-    IMAGE_FILE_PATH_DISTORTED = ""
+    # ── Backbone ──
+    main_input = Input(shape=INPUT_SHAPE, dtype='float32', name='main_input')
+    backbone = MobileNet(weights='imagenet', include_top=False,
+                         input_tensor=main_input, input_shape=INPUT_SHAPE)
+    backbone.trainable = False
+    features = Flatten(name='phi-flattened')(backbone.output)
 
-    focal_start = 50
-    focal_end = 500
-    dist_end = 1.2
+    # ── Cabeça focal ──
+    x_focal = features
+    for i in range(n_layers_focal):
+        units = max(16, 256 // (2 ** i))
+        x_focal = Dense(units, activation='relu')(x_focal)
+        if dropout_rate > 0:
+            x_focal = Dropout(dropout_rate)(x_focal)
+    output_focal = Dense(1, activation='sigmoid', name='output_focal')(x_focal)
 
-    def get_paths(IMAGE_FILE_PATH_DISTORTED):
-        paths_train = glob.glob(IMAGE_FILE_PATH_DISTORTED + 'train\\' + "*.jpg")
-        paths_train.sort()
-        labels_focal_train = [(float(path.split('_f_')[1].split('_d_')[0]) - focal_start) / (focal_end - focal_start) for path in paths_train]
-        labels_distortion_train = [float(path.split('_d_')[1].split('.jpg')[0]) / dist_end for path in paths_train]
-        paths_valid = glob.glob(IMAGE_FILE_PATH_DISTORTED + 'valid\\' + "*.jpg")
-        paths_valid.sort()
-        labels_focal_valid = [(float(path.split('_f_')[1].split('_d_')[0]) - focal_start) / (focal_end - focal_start) for path in paths_valid]
-        labels_distortion_valid = [float(path.split('_d_')[1].split('.jpg')[0]) / dist_end for path in paths_valid]
-        return paths_train, list(zip(labels_focal_train, labels_distortion_train)), paths_valid, list(zip(labels_focal_valid, labels_distortion_valid))
+    # ── Cabeça de distorção ──
+    x_dist = features
+    for i in range(n_layers_dist):
+        units = max(16, 256 // (2 ** i))
+        x_dist = Dense(units, activation='relu')(x_dist)
+        if dropout_rate > 0:
+            x_dist = Dropout(dropout_rate)(x_dist)
+    output_distortion = Dense(1, activation='sigmoid', name='output_distortion')(x_dist)
 
+    model = Model(inputs=main_input, outputs=[output_focal, output_distortion])
+    model.compile(
+        optimizer=optimizers.Adam(learning_rate=learning_rate),
+        loss={'output_focal': loss_fn, 'output_distortion': loss_fn},
+    )
+
+    # ── Dados ──
     paths_train, labels_train, paths_valid, labels_valid = get_paths(IMAGE_FILE_PATH_DISTORTED)
 
-    print(len(paths_train), 'train samples')
-    print(len(paths_valid), 'valid samples')
+    gen_train = RotNetDataGenerator(
+        input_shape=INPUT_SHAPE, batch_size=BATCH_SIZE, one_hot=True,
+        preprocess_func=preprocess_input, shuffle=True
+    ).generate(paths_train, labels_train)
 
-    input_shape = (224, 224, 3)
-    main_input = Input(shape=input_shape, dtype='float32', name='main_input')
-    #phi_model = InceptionV3(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)   #PROCESSADO
-    #phi_model = Xception(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)     #PROCESSADO / PROBLEMA
-    #phi_model = VGG19(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)
-    #phi_model = VGG16(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)         #PROCESSADO
-    #phi_model = ResNet50(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)
-    phi_model = MobileNet(weights='imagenet', include_top=False, input_tensor=main_input, input_shape=input_shape)
-    phi_model.trainable = False
-    phi_features = phi_model.output
-    phi_flattened = Flatten(name='phi-flattened')(phi_features)
+    gen_valid = RotNetDataGenerator(
+        input_shape=INPUT_SHAPE, batch_size=BATCH_SIZE, one_hot=True,
+        preprocess_func=preprocess_input, shuffle=True
+    ).generate(paths_valid, labels_valid)
 
-    nLayersFocal = trial.suggest_int("nLayersFocal", 2, 12)
-    for i in range(1, nLayersFocal+1):
-        if i == 1:
-            hidden_dense_focal = Dense(256 // i, activation='relu')(phi_flattened)
-        else:
-            hidden_dense_focal = Dense(256 // i, activation='relu')(hidden_dense_focal)
+    # ── Callbacks ──
+    tensorboard   = TensorBoard(log_dir=output_log)
+    checkpointer  = CustomModelCheckpoint(
+        model_for_saving=model,
+        filepath=os.path.join(output_weight, "weights_{epoch:02d}_{val_loss:.4f}.h5"),
+        save_best_only=True, monitor='val_loss', save_weights_only=True,
+    )
+    early_stopping = EarlyStopping(
+        monitor='val_loss', patience=EARLY_STOP_PATIENCE, restore_best_weights=True
+    )
+    pruning_cb = OptunaPruningCallback(trial)
 
-    nLayersDist = trial.suggest_int("nLayersDist", 2, 12)
-    for i in range(1, nLayersDist):
-        if i == 1:
-            hidden_dense_dist = Dense(256 // i, activation='relu')(phi_flattened)
-        else:
-            hidden_dense_dist = Dense(256 // i, activation='relu')(hidden_dense_dist)
+    # ── Treino ──
+    history = model.fit(
+        x=gen_train,
+        steps_per_epoch=len(paths_train) // BATCH_SIZE,
+        epochs=NB_EPOCH,
+        validation_data=gen_valid,
+        validation_steps=len(paths_valid) // BATCH_SIZE,
+        callbacks=[tensorboard, checkpointer, early_stopping, pruning_cb],
+        use_multiprocessing=False,
+        workers=1,
+    )
 
-    final_output_focal = Dense(1, activation='relu', name='output_focal')(hidden_dense_focal)
-    final_output_distortion = Dense(1, activation='relu', name='output_distortion')(hidden_dense_dist)
-    model = Model(inputs=main_input, outputs=[final_output_focal, final_output_distortion])
-
-    adam = optimizers.Adam()  # learning_rate=1e-3
-    model.compile(optimizer=adam, loss={'output_focal': 'mse', 'output_distortion': 'mse'})
-    #model.compile(optimizer=adam, loss={'output_focal': 'logcosh', 'output_distortion': 'logcosh'}, metrics={'output_focal': 'logcosh', 'output_distortion': 'logcosh'})
-
-    # model_json = model.to_json()
-    # with open(output_folder + "model.json", "w") as json_file:
-    #     json_file.write(model_json)
-
-    # copyfile(__file__, output_folder + os.path.basename(__file__))
-
-    tensorboard = TensorBoard(log_dir=output_log)
-    checkpointer = CustomModelCheckpoint(model_for_saving=model, filepath=output_weight + "weights_{epoch:02d}_{val_loss:.2f}.h5", save_best_only=True, monitor='val_loss', save_weights_only=True)
-    early_stopping = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
-
-    generator_training = RotNetDataGenerator(input_shape=input_shape, batch_size=batch_size, one_hot=True, preprocess_func=preprocess_input, shuffle=True).generate(paths_train, labels_train)
-    generator_valid = RotNetDataGenerator(input_shape=input_shape, batch_size=batch_size, one_hot=True, preprocess_func=preprocess_input, shuffle=True).generate(paths_valid, labels_valid)
-
-    #model.fit(x=generator_training, steps_per_epoch=len(paths_train) // batch_size, epochs=nb_epoch, validation_data=generator_valid, validation_steps=len(paths_valid) // batch_size, callbacks=[tensorboard, checkpointer, early_stopping], use_multiprocessing=False, workers=1)
-    history = model.fit(x=generator_training, steps_per_epoch=100, epochs=nb_epoch,
-              validation_data=generator_valid, validation_steps=50,
-              callbacks=[tensorboard, checkpointer], use_multiprocessing=False, workers=1)
-
-    return history.history['val_loss'][-1]
+    return min(history.history['val_loss'])
 
 
+# ─── Entry point ──────────────────────────────────────────────────────────────
 if __name__ == '__main__':
     multiprocessing.freeze_support()
-    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.CmaEsSampler())
-    study.optimize(main, n_trials=100)
 
-    trial = study.best_trial
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=42),
+        pruner=optuna.pruners.MedianPruner(n_warmup_steps=5),
+    )
+    study.optimize(objective, n_trials=N_TRIALS)
 
-    print("Accuracy: {}".format(trial.value))
-    print("Best hyperparameters: {}".format(trial.params))
+    best = study.best_trial
+    print(f"\nMelhor val_loss : {best.value:.6f}")
+    print(f"Melhores params : {best.params}")
