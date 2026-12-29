@@ -1,0 +1,8 @@
+numpy==1.24.2
+tensorflow==2.9.1
+optuna==3.0.3
+opencv-python
+tensorflow-hub
+
+# Dependências completas e específicas de treino/predição estão em:
+#   network_training/Regression/Single_net/requirements.txt

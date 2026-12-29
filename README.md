@@ -30,7 +30,7 @@ Current stack (see `network_training/Regression/Single_net/requirements.txt`):
 - `tensorflow-hub` (only required for the ViT-B/16 variant)
 - Environment managed with [`uv`](https://docs.astral.sh/uv/)
 
-> Legacy scripts under `prediction/Regression/Single_net/` (`predict_regressor_dist_focal_to_textfile.py` and the InceptionV3-based variants) target the old Python 2.7 / Keras 2.1 / TensorFlow 1.4 stack and are kept for historical reference only.
+> Legacy scripts under `prediction/Regression/Single_net/legacy/` (`predict_regressor_dist_focal_to_textfile.py` and the InceptionV3-based variants) target the old Python 2.7 / Keras 2.1 / TensorFlow 1.4 stack and are kept for historical reference only.
 
 ## Dataset
 Images must follow the naming convention `<prefix>_f_<focal>_d_<distortion>.jpg`, split into `train/` and `valid/` subfolders under a dataset root. Generation and splitting scripts are in `dataset/` (`continuous_dataset_generation*.py`, `discrete_dataset_generation*.py`, `split_dataset*.py`).
