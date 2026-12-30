@@ -1,4 +1,7 @@
 # AeroCalib
+
+![AeroCalib logo](aerocalib-logo.png)
+
 ## Table of contents
 
 - [Short description](#short-description)
